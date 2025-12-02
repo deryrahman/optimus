@@ -3,7 +3,6 @@ project_name: optimus
 before:
   hooks:
     - make install
-    - make generate
 builds:
   - main: ./main.go
     id: "optimus"
@@ -11,25 +10,23 @@ builds:
     flags:
       - -a
     ldflags:
-      - -s -w -X github.com/odpf/optimus/config.Version={{.Tag}} -X github.com/odpf/optimus/config.BuildCommit={{.FullCommit}} -X github.com/odpf/optimus/config.BuildDate={{.Date}}
+      - -s -w -X github.com/goto/optimus/config.BuildVersion={{ .Version }} -X github.com/goto/optimus/config.BuildCommit={{.FullCommit}} -X github.com/goto/optimus/config.BuildDate={{.Date}}
     goos:
       - linux
       - darwin
       - windows
     goarch:
       - amd64
-      - 386
-      - arm
       - arm64
     env:
       - CGO_ENABLED=0
 archives:
-  - replacements:
-      darwin: macos
-      linux: linux
-      windows: windows
-      386: i386
-      amd64: x86_64
+  - name_template: >-
+      {{ .ProjectName }}_{{ .Version }}_
+      {{- if eq .Os "darwin" }}macos
+      {{- else }}{{ .Os }}{{ end }}_
+      {{- if eq .Arch "amd64" }}x86_64
+      {{- else }}{{ .Arch }}{{ end }}
     format_overrides:
       - goos: windows
         format: zip
@@ -56,22 +53,24 @@ dockers:
       - optimus
     dockerfile: Dockerfile
     image_templates:
-      - 'docker.io/odpf/{{.ProjectName}}:latest'
-      - 'docker.io/odpf/{{.ProjectName}}:{{ .Version }}'
-      - 'docker.io/odpf/{{.ProjectName}}:{{ .Tag }}-amd64'
+      - 'docker.io/gotocompany/{{.ProjectName}}:{{ .Version }}'
+      - 'docker.io/gotocompany/{{.ProjectName}}:{{ .Version }}-amd64'
+    extra_files:
+      - entrypoint_init_container.sh
 brews:
   - name: optimus
     tap:
-      owner: odpf
-      name: homebrew-taps
+      owner: goto
+      name: homebrew-tap
     license: "Apache 2.0"
     description: "Optimus helps your organization to build & manage data pipelines with ease."
-    homepage: https://odpf.github.io/optimus
+    homepage: https://goto.github.io/optimus
     folder: Formula
+    skip_upload: auto
     dependencies:
       - name: git
     install: |-
       bin.install "optimus"
     commit_author:
-      name: Kush Sharma
-      email: 3647166+kushsharma@users.noreply.github.com
+      name: github-actions[bot]
+      email: 41898282+github-actions[bot]@users.noreply.github.com

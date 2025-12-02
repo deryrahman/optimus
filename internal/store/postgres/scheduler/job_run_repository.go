@@ -1,0 +1,596 @@
+package scheduler
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/goto/optimus/core/scheduler"
+	"github.com/goto/optimus/core/tenant"
+	"github.com/goto/optimus/internal/errors"
+	"github.com/goto/optimus/internal/lib/interval"
+)
+
+const (
+	columnsToStore = `job_name, namespace_name, project_name, scheduled_at, start_time, end_time, window_start, window_end, status, sla_definition, sla_alert`
+	jobRunColumns  = `id, ` + columnsToStore + `, monitoring`
+	dbTimeFormat   = "2006-01-02 15:04:05.000000+00"
+)
+
+type JobRunRepository struct {
+	db *pgxpool.Pool
+}
+
+type jobRun struct {
+	ID uuid.UUID
+
+	JobName       string
+	NamespaceName string
+	ProjectName   string
+
+	ScheduledAt time.Time
+	StartTime   time.Time
+	EndTime     *time.Time
+	WindowStart *time.Time
+	WindowEnd   *time.Time
+
+	Status        string
+	SLAAlert      bool
+	SLADefinition int64
+
+	CreatedAt time.Time
+	UpdatedAt time.Time
+
+	Monitoring json.RawMessage
+}
+
+func (j *jobRun) toJobRun() (*scheduler.JobRun, error) {
+	t, err := tenant.NewTenant(j.ProjectName, j.NamespaceName)
+	if err != nil {
+		return nil, err
+	}
+	state, err := scheduler.StateFromString(j.Status)
+	if err != nil {
+		return nil, errors.AddErrContext(err, scheduler.EntityJobRun, "invalid job run state in database")
+	}
+	var monitoring map[string]any
+	if j.Monitoring != nil {
+		if err := json.Unmarshal(j.Monitoring, &monitoring); err != nil {
+			return nil, errors.AddErrContext(err, scheduler.EntityJobRun, "invalid monitoring values in database")
+		}
+	}
+	var windowStart *time.Time
+	if j.WindowStart != nil {
+		t1 := j.WindowStart.UTC()
+		windowStart = &t1
+	}
+
+	var windowEnd *time.Time
+	if j.WindowEnd != nil {
+		t2 := j.WindowEnd.UTC()
+		windowEnd = &t2
+	}
+
+	return &scheduler.JobRun{
+		ID:            j.ID,
+		JobName:       scheduler.JobName(j.JobName),
+		Tenant:        t,
+		State:         state,
+		ScheduledAt:   j.ScheduledAt,
+		SLAAlert:      j.SLAAlert,
+		StartTime:     j.StartTime,
+		EndTime:       j.EndTime,
+		WindowStart:   windowStart,
+		WindowEnd:     windowEnd,
+		SLADefinition: j.SLADefinition,
+		Monitoring:    monitoring,
+	}, nil
+}
+
+func (j *JobRunRepository) GetByID(ctx context.Context, id scheduler.JobRunID) (*scheduler.JobRun, error) {
+	var jr jobRun
+	getJobRunByID := `SELECT ` + jobRunColumns + ` FROM job_run where id = $1`
+	err := j.db.QueryRow(ctx, getJobRunByID, id.UUID()).
+		Scan(&jr.ID, &jr.JobName, &jr.NamespaceName, &jr.ProjectName, &jr.ScheduledAt, &jr.StartTime, &jr.EndTime,
+			&jr.WindowStart, &jr.WindowEnd, &jr.Status, &jr.SLADefinition, &jr.SLAAlert, &jr.Monitoring)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, errors.NotFound(scheduler.EntityJobRun, "no record for job run id "+id.UUID().String())
+		}
+		return nil, errors.Wrap(scheduler.EntityJobRun, "error while getting job run", err)
+	}
+	return jr.toJobRun()
+}
+
+func (j *JobRunRepository) GetLatestRun(ctx context.Context, project tenant.ProjectName, jobName scheduler.JobName, runState *scheduler.State) (*scheduler.JobRun, error) {
+	var jr jobRun
+	var stateClause string
+	if runState != nil {
+		stateClause = fmt.Sprintf(" and status = '%s'", runState)
+	}
+	getLatestRun := fmt.Sprintf("SELECT %s, created_at FROM job_run j where project_name = $1 and job_name = $2 %s order by scheduled_at desc limit 1", jobRunColumns, stateClause)
+	err := j.db.QueryRow(ctx, getLatestRun, project, jobName).
+		Scan(&jr.ID, &jr.JobName, &jr.NamespaceName, &jr.ProjectName, &jr.ScheduledAt, &jr.StartTime, &jr.EndTime,
+			&jr.WindowStart, &jr.WindowEnd, &jr.Status, &jr.SLADefinition, &jr.SLAAlert, &jr.Monitoring, &jr.CreatedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, errors.NotFound(scheduler.EntityJobRun, "no record for job:"+jobName.String()+stateClause)
+		}
+		return nil, errors.Wrap(scheduler.EntityJobRun, "error while getting run", err)
+	}
+	return jr.toJobRun()
+}
+
+func (j *JobRunRepository) GetRunsByInterval(ctx context.Context, project tenant.ProjectName, jobName scheduler.JobName, interval interval.Interval) ([]*scheduler.JobRun, error) {
+	var jobRunList []*scheduler.JobRun
+
+	getRuns := fmt.Sprintf("SELECT %s FROM job_run j where project_name = $1 and job_name = $2 and window_end >= $3 and window_start <= $4", jobRunColumns)
+	rows, err := j.db.Query(ctx, getRuns, project, jobName, interval.Start(), interval.End())
+	if err != nil {
+		return nil, errors.Wrap(scheduler.EntityJobRun, "error while getting job runs", err)
+	}
+	for rows.Next() {
+		var jr jobRun
+		err := rows.Scan(&jr.ID, &jr.JobName, &jr.NamespaceName, &jr.ProjectName, &jr.ScheduledAt, &jr.StartTime, &jr.EndTime,
+			&jr.WindowStart, &jr.WindowEnd, &jr.Status, &jr.SLADefinition, &jr.SLAAlert, &jr.Monitoring)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return []*scheduler.JobRun{}, nil
+			}
+			return nil, errors.Wrap(scheduler.EntityJobRun, "error while getting run", err)
+		}
+		jobRun, err := jr.toJobRun()
+		if err != nil {
+			return nil, errors.Wrap(scheduler.EntityJobRun, "error while getting job runs", err)
+		}
+		jobRunList = append(jobRunList, jobRun)
+	}
+	return jobRunList, nil
+}
+
+func (j *JobRunRepository) GetRunsByTimeRange(ctx context.Context, project tenant.ProjectName, jobName scheduler.JobName, runState *scheduler.State, since, until time.Time) ([]*scheduler.JobRun, error) {
+	var jobRunList []*scheduler.JobRun
+	var stateClause string
+	if runState != nil {
+		stateClause = fmt.Sprintf(" and status = '%s'", runState)
+	}
+	getLatestRun := fmt.Sprintf("SELECT %s, created_at FROM job_run j where project_name = $1 and job_name = $2 and scheduled_at >= $3 and scheduled_at <= $4 %s", jobRunColumns, stateClause)
+	rows, err := j.db.Query(ctx, getLatestRun, project, jobName, since, until)
+	if err != nil {
+		return nil, errors.Wrap(scheduler.EntityJobRun, "error while getting job runs", err)
+	}
+	for rows.Next() {
+		var jr jobRun
+		err := rows.Scan(&jr.ID, &jr.JobName, &jr.NamespaceName, &jr.ProjectName, &jr.ScheduledAt, &jr.StartTime, &jr.EndTime,
+			&jr.WindowStart, &jr.WindowEnd, &jr.Status, &jr.SLADefinition, &jr.SLAAlert, &jr.Monitoring, &jr.CreatedAt)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return []*scheduler.JobRun{}, nil
+			}
+			return nil, errors.Wrap(scheduler.EntityJobRun, "error while getting run", err)
+		}
+		jobRun, err := jr.toJobRun()
+		if err != nil {
+			return nil, errors.Wrap(scheduler.EntityJobRun, "error while getting job runs", err)
+		}
+		jobRunList = append(jobRunList, jobRun)
+	}
+	return jobRunList, nil
+}
+
+func (j *JobRunRepository) GetByScheduledAt(ctx context.Context, t tenant.Tenant, jobName scheduler.JobName, scheduledAt time.Time) (*scheduler.JobRun, error) {
+	var jr jobRun
+	// todo: check if `order by created_at desc limit 1` is required
+	getJobRunByScheduledAt := `SELECT ` + jobRunColumns + `, created_at FROM job_run j where project_name = $1 and namespace_name = $2 and job_name = $3 and scheduled_at = $4 order by created_at desc limit 1`
+	err := j.db.QueryRow(ctx, getJobRunByScheduledAt, t.ProjectName(), t.NamespaceName(), jobName, scheduledAt).
+		Scan(&jr.ID, &jr.JobName, &jr.NamespaceName, &jr.ProjectName, &jr.ScheduledAt, &jr.StartTime, &jr.EndTime,
+			&jr.WindowStart, &jr.WindowEnd, &jr.Status, &jr.SLADefinition, &jr.SLAAlert, &jr.Monitoring, &jr.CreatedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, errors.NotFound(scheduler.EntityJobRun, "no record for job:"+jobName.String()+" scheduled at: "+scheduledAt.String())
+		}
+		return nil, errors.Wrap(scheduler.EntityJobRun, "error while getting run", err)
+	}
+	return jr.toJobRun()
+}
+
+func (j *JobRunRepository) GetByScheduledTimes(ctx context.Context, t tenant.Tenant, jobName scheduler.JobName, scheduleTimes []time.Time) ([]*scheduler.JobRun, error) {
+	var jobRunList []*scheduler.JobRun
+	var scheduledTimesString []string
+	for _, scheduleTime := range scheduleTimes {
+		scheduledTimesString = append(scheduledTimesString, scheduleTime.UTC().Format(dbTimeFormat))
+	}
+
+	getJobRunByScheduledTimesTemp := `SELECT ` + jobRunColumns + `,created_at FROM job_run j where project_name = $1 and namespace_name = $2 and job_name = $3 and scheduled_at in ('` + strings.Join(scheduledTimesString, "', '") + `')`
+	rows, err := j.db.Query(ctx, getJobRunByScheduledTimesTemp, t.ProjectName(), t.NamespaceName(), jobName.String())
+	if err != nil {
+		return nil, errors.Wrap(scheduler.EntityJobRun, "error while getting job runs", err)
+	}
+	for rows.Next() {
+		var jr jobRun
+		err := rows.Scan(&jr.ID, &jr.JobName, &jr.NamespaceName, &jr.ProjectName, &jr.ScheduledAt, &jr.StartTime, &jr.EndTime,
+			&jr.WindowStart, &jr.WindowEnd, &jr.Status, &jr.SLADefinition, &jr.SLAAlert, &jr.Monitoring, &jr.CreatedAt)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil, errors.NotFound(scheduler.EntityJobRun, "no record of job run :"+jobName.String()+" for schedule Times : "+strings.Join(scheduledTimesString, ", "))
+			}
+			return nil, errors.Wrap(scheduler.EntityJobRun, "error while getting job runs", err)
+		}
+		jobRun, err := jr.toJobRun()
+		if err != nil {
+			return nil, errors.Wrap(scheduler.EntityJobRun, "error while getting job runs", err)
+		}
+		jobRunList = append(jobRunList, jobRun)
+	}
+
+	return jobRunList, nil
+}
+
+func (j *JobRunRepository) GetPercentileDurationByJobNames(ctx context.Context, jobNames []scheduler.JobName, operators map[string][]string, referenceTime time.Time, lastNRuns, percentile int) (map[scheduler.JobName]*time.Duration, error) {
+	if len(jobNames) == 0 {
+		return map[scheduler.JobName]*time.Duration{}, nil
+	}
+
+	var isTask bool
+	var hookNames []string
+	if operators != nil {
+		if _, ok := operators["task"]; ok {
+			isTask = true
+		}
+		if val, ok := operators["hook"]; ok {
+			hookNames = val
+		}
+	}
+
+	jobTaskDurations := make(map[scheduler.JobName]*time.Duration)
+	jobHookDurations := make(map[scheduler.JobName][]*time.Duration)
+	var err error
+	if operators == nil || isTask {
+		jobTaskDurations, err = j.getTaskDuration(ctx, jobNames, referenceTime, lastNRuns, percentile)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if operators == nil || len(hookNames) > 0 {
+		jobHookDurations, err = j.getHookDuration(ctx, jobNames, hookNames, referenceTime, lastNRuns, percentile)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// merge task and hook durations
+	jobDurations := make(map[scheduler.JobName]*time.Duration)
+	for jobName, duration := range jobTaskDurations {
+		jobDurations[jobName] = duration
+	}
+	for jobName, durations := range jobHookDurations {
+		duration := time.Duration(0)
+		for _, d := range durations {
+			if d != nil {
+				duration += *d
+			}
+		}
+		if existingDuration, ok := jobDurations[jobName]; ok {
+			// sum durations if both task and hook exist for the job
+			sum := *existingDuration + duration
+			jobDurations[jobName] = &sum
+		} else {
+			jobDurations[jobName] = &duration
+		}
+	}
+
+	return jobDurations, nil
+}
+
+func (j *JobRunRepository) getTaskDuration(ctx context.Context, jobNames []scheduler.JobName, referenceTime time.Time, lastNRuns, percentile int) (map[scheduler.JobName]*time.Duration, error) {
+	if len(jobNames) == 0 {
+		return map[scheduler.JobName]*time.Duration{}, nil
+	}
+	query := getQueryTask(lastNRuns, percentile)
+	rows, err := j.db.Query(ctx, query, jobNames, referenceTime)
+	if err != nil {
+		return nil, errors.Wrap(scheduler.EntityJobRun, "error while getting job runs duration", err)
+	}
+	jobDurations := make(map[scheduler.JobName]*time.Duration)
+	for rows.Next() {
+		var jobName string
+		var percentileDurationSeconds float64
+		err := rows.Scan(&jobName, &percentileDurationSeconds)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return map[scheduler.JobName]*time.Duration{}, nil
+			}
+			return nil, errors.Wrap(scheduler.EntityJobRun, "error while getting job runs duration on scan", err)
+		}
+		duration := time.Duration(percentileDurationSeconds * float64(time.Second))
+		jobDurations[scheduler.JobName(jobName)] = &duration
+	}
+	return jobDurations, nil
+}
+
+func (j *JobRunRepository) getHookDuration(ctx context.Context, jobNames []scheduler.JobName, hookNames []string, referenceTime time.Time, lastNRuns, percentile int) (map[scheduler.JobName][]*time.Duration, error) {
+	if len(jobNames) == 0 {
+		return map[scheduler.JobName][]*time.Duration{}, nil
+	}
+	query := getQueryHook(lastNRuns, percentile, hookNames)
+	args := []any{jobNames, referenceTime}
+	if len(hookNames) > 0 {
+		args = append(args, hookNames)
+	}
+	rows, err := j.db.Query(ctx, query, args...)
+	if err != nil {
+		return nil, errors.Wrap(scheduler.EntityJobRun, "error while getting job runs duration", err)
+	}
+	jobDurations := make(map[scheduler.JobName][]*time.Duration)
+	for rows.Next() {
+		var jobName string
+		var hookName string
+		var percentileDurationSeconds float64
+		err := rows.Scan(&jobName, &hookName, &percentileDurationSeconds)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return map[scheduler.JobName][]*time.Duration{}, nil
+			}
+			return nil, errors.Wrap(scheduler.EntityJobRun, "error while getting job runs duration on scan", err)
+		}
+		duration := time.Duration(percentileDurationSeconds * float64(time.Second))
+		if _, ok := jobDurations[scheduler.JobName(jobName)]; !ok {
+			jobDurations[scheduler.JobName(jobName)] = []*time.Duration{}
+		}
+		jobDurations[scheduler.JobName(jobName)] = append(jobDurations[scheduler.JobName(jobName)], &duration)
+	}
+	return jobDurations, nil
+}
+
+func getQueryTask(lastNRuns, percentile int) string {
+	query := fmt.Sprintf(`
+	WITH last_n_runs AS (
+		SELECT
+			j.id AS job_run_id,
+			j.job_name,
+			t.start_time,
+			t.end_time,
+			ROW_NUMBER() OVER (
+				PARTITION BY j.job_name
+				ORDER BY j.scheduled_at DESC
+			) AS rn
+		FROM job_run j
+		JOIN task_run t ON t.job_run_id = j.id
+		WHERE t.end_time IS NOT NULL
+		AND j.job_name = ANY($1)
+		AND j.updated_at <= $2
+		and t.status = 'success'
+	)
+	SELECT
+		job_name,
+		percentile_cont(0.%d) WITHIN GROUP (
+			ORDER BY EXTRACT(EPOCH FROM (end_time - start_time))
+		) AS percentile_duration_seconds
+	FROM last_n_runs
+	WHERE rn <= %d
+	GROUP BY job_name;
+	`, percentile, lastNRuns)
+
+	return query
+}
+
+func getQueryHook(lastNRuns, percentile int, hookNames []string) string {
+	hookFilter := ""
+	if len(hookNames) > 0 {
+		hookFilter = " AND h.name = ANY($3) "
+	}
+
+	query := fmt.Sprintf(`
+	WITH last_n_runs AS (
+		SELECT
+			j.id AS job_run_id,
+			j.job_name,
+			h.name AS hook_name,
+			h.start_time,
+			h.end_time,
+			ROW_NUMBER() OVER (
+				PARTITION BY j.job_name
+				ORDER BY j.scheduled_at DESC
+			) AS rn
+		FROM job_run j
+		JOIN hook_run h ON h.job_run_id = j.id
+		WHERE h.end_time IS NOT NULL
+		and h.status = 'success'
+		AND j.job_name = ANY($1)
+		AND j.updated_at <= $2
+		%s
+	)
+	SELECT
+		job_name,
+		hook_name,
+		percentile_cont(0.%d) WITHIN GROUP (
+			ORDER BY EXTRACT(EPOCH FROM (end_time - start_time))
+		) AS percentile_duration_seconds
+	FROM last_n_runs
+	WHERE rn <= %d
+	GROUP BY job_name, hook_name;
+	`, hookFilter, percentile, lastNRuns)
+
+	return query
+}
+
+func (j *JobRunRepository) UpdateState(ctx context.Context, jobRunID uuid.UUID, status scheduler.State) error {
+	updateJobRun := "update job_run set status = $1, updated_at = NOW() where id = $2"
+	_, err := j.db.Exec(ctx, updateJobRun, status, jobRunID)
+	return errors.WrapIfErr(scheduler.EntityJobRun, "unable to update job run", err)
+}
+
+func (j *JobRunRepository) Update(ctx context.Context, jobRunID uuid.UUID, endTime time.Time, status scheduler.State) error {
+	updateJobRun := "update job_run set status = $1, end_time = $2, updated_at = NOW() where id = $3"
+	_, err := j.db.Exec(ctx, updateJobRun, status, endTime, jobRunID)
+	return errors.WrapIfErr(scheduler.EntityJobRun, "unable to update job run", err)
+}
+
+func (j *JobRunRepository) UpdateSLA(ctx context.Context, jobName scheduler.JobName, projectName tenant.ProjectName, scheduleTimes []time.Time) error {
+	if len(scheduleTimes) == 0 {
+		return nil
+	}
+	var scheduleTimesListString []string
+	for _, scheduleTime := range scheduleTimes {
+		scheduleTimesListString = append(scheduleTimesListString, scheduleTime.UTC().Format(dbTimeFormat))
+	}
+	query := `
+update
+    job_run
+set
+    sla_alert = True, updated_at = NOW()
+where
+    job_name = $1 and project_name = $2 and scheduled_at IN ('` + strings.Join(scheduleTimesListString, "', '") + "')"
+	_, err := j.db.Exec(ctx, query, jobName, projectName)
+
+	return errors.WrapIfErr(scheduler.EntityJobRun, "cannot update job Run State as SLA miss", err)
+}
+
+func (j *JobRunRepository) UpdateMonitoring(ctx context.Context, jobRunID uuid.UUID, monitoringValues map[string]any) error {
+	monitoringBytes, err := json.Marshal(monitoringValues)
+	if err != nil {
+		return errors.Wrap(scheduler.EntityJobRun, "error marshalling monitoring values", err)
+	}
+	query := `update job_run set monitoring = $1 where id = $2`
+	_, err = j.db.Exec(ctx, query, monitoringBytes, jobRunID)
+	return errors.WrapIfErr(scheduler.EntityJobRun, "cannot update monitoring", err)
+}
+
+func (j *JobRunRepository) Create(ctx context.Context, t tenant.Tenant, jobName scheduler.JobName, scheduledAt time.Time, window interval.Interval, slaDefinitionInSec int64) error {
+	// TODO: startTime should be event time
+	insertJobRun := `INSERT INTO job_run (` + columnsToStore + `, created_at, updated_at) values ($1, $2, $3, $4, NOW(), null, $5, $6, $7, $8, FALSE, NOW(), NOW()) ON CONFLICT DO NOTHING`
+	_, err := j.db.Exec(ctx, insertJobRun, jobName, t.NamespaceName(), t.ProjectName(), scheduledAt, window.Start(), window.End(), scheduler.StateRunning, slaDefinitionInSec)
+	return errors.WrapIfErr(scheduler.EntityJobRun, "unable to create job run", err)
+}
+
+func (j *JobRunRepository) GetRunSummaryByIdentifiers(ctx context.Context, identifiers []scheduler.JobRunIdentifier) ([]*scheduler.JobRunSummary, error) {
+	if len(identifiers) == 0 {
+		return []*scheduler.JobRunSummary{}, nil
+	}
+
+	var conditions []string
+	var args []any
+	argIndex := 1
+
+	for _, identifier := range identifiers {
+		condition := fmt.Sprintf("(jr.job_name = $%d AND jr.scheduled_at = $%d)",
+			argIndex, argIndex+1)
+		conditions = append(conditions, condition)
+		args = append(args, identifier.JobName, identifier.ScheduledAt.UTC().Format(dbTimeFormat))
+		argIndex += 2
+	}
+
+	query := fmt.Sprintf(`
+WITH operations AS (
+	SELECT 
+		jr.job_name,
+		jr.project_name,
+		jr.scheduled_at,
+		jr.start_time AS job_start_time,
+		CASE
+			WHEN jr.status = 'success' THEN jr.end_time
+			ELSE NULL
+		END AS job_end_time,
+		opr.operation_type,
+		opr.start_time,
+		opr.status,
+		CASE
+			WHEN opr.status = 'success' THEN opr.end_time
+			ELSE NULL
+		END AS end_time,
+		CASE 
+			WHEN opr.operation_type = 'sensor' THEN 
+				ROW_NUMBER() OVER (PARTITION BY jr.job_name, jr.project_name, jr.scheduled_at, opr.operation_type ORDER BY CASE WHEN opr.status = 'success' THEN 0 ELSE 1 END, opr.end_time DESC)
+			ELSE 
+				ROW_NUMBER() OVER (PARTITION BY jr.job_name, jr.project_name, jr.scheduled_at, opr.operation_type ORDER BY CASE WHEN opr.status = 'success' THEN 0 ELSE 1 END, opr.start_time ASC)
+		END as rn
+	FROM job_run jr
+	JOIN (
+		SELECT job_run_id, start_time, end_time, status, 'sensor' AS operation_type FROM sensor_run 
+		UNION ALL 
+		SELECT job_run_id, start_time, end_time, status, 'task' AS operation_type FROM task_run 
+		UNION ALL 
+		SELECT job_run_id, start_time, end_time, status, 'hook' AS operation_type FROM hook_run 
+	) opr ON opr.job_run_id = jr.id
+	WHERE (%s)
+	AND jr.project_name NOT LIKE '%%-preprod'
+)
+SELECT 
+	job_name,
+	scheduled_at,
+	job_start_time,
+	job_end_time,
+	MAX(CASE WHEN operation_type = 'sensor' AND rn = 1 THEN start_time END) as sensor_start_time,
+	MAX(CASE WHEN operation_type = 'sensor' AND rn = 1 THEN end_time END) as sensor_end_time,
+	MAX(CASE WHEN operation_type = 'task' AND rn = 1 THEN start_time END) as task_start_time,
+	MAX(CASE WHEN operation_type = 'task' AND rn = 1 THEN end_time END) as task_end_time,
+	MAX(CASE WHEN operation_type = 'hook' AND rn = 1 THEN start_time END) as hook_start_time,
+	MAX(CASE WHEN operation_type = 'hook' AND rn = 1 THEN end_time END) as hook_end_time
+FROM operations
+WHERE rn = 1
+GROUP BY job_name, scheduled_at, job_start_time, job_end_time
+ORDER BY scheduled_at DESC
+	`, strings.Join(conditions, " OR "))
+
+	rows, err := j.db.Query(ctx, query, args...)
+	if err != nil {
+		return nil, errors.Wrap(scheduler.EntityJobRun, "error while getting job run summaries", err)
+	}
+	defer rows.Close()
+
+	var summaries []*scheduler.JobRunSummary
+	for rows.Next() {
+		var (
+			jobName         string
+			scheduledAt     time.Time
+			jobStartTime    *time.Time
+			jobEndTime      *time.Time
+			sensorStartTime *time.Time
+			sensorEndTime   *time.Time
+			taskStartTime   *time.Time
+			taskEndTime     *time.Time
+			hookStartTime   *time.Time
+			hookEndTime     *time.Time
+		)
+
+		err = rows.Scan(&jobName, &scheduledAt, &jobStartTime, &jobEndTime,
+			&sensorStartTime, &sensorEndTime,
+			&taskStartTime, &taskEndTime,
+			&hookStartTime, &hookEndTime)
+		if err != nil {
+			return nil, errors.Wrap(scheduler.EntityJobRun, "error while scanning job run summary", err)
+		}
+
+		summary := &scheduler.JobRunSummary{
+			JobName:       scheduler.JobName(jobName),
+			ScheduledAt:   scheduledAt,
+			JobStartTime:  jobStartTime,
+			JobEndTime:    jobEndTime,
+			WaitStartTime: sensorStartTime,
+			WaitEndTime:   sensorEndTime,
+			TaskStartTime: taskStartTime,
+			TaskEndTime:   taskEndTime,
+			HookStartTime: hookStartTime,
+			HookEndTime:   hookEndTime,
+		}
+		summaries = append(summaries, summary)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, errors.Wrap(scheduler.EntityJobRun, "error iterating job run rows", err)
+	}
+
+	return summaries, nil
+}
+
+func NewJobRunRepository(pool *pgxpool.Pool) *JobRunRepository {
+	return &JobRunRepository{
+		db: pool,
+	}
+}
