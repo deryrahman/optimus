@@ -1,0 +1,10 @@
+version: 2
+name: echo
+description: Echo sample plugin for optimus
+
+plugin_versions:
+  default:
+    image: docker.io/busybox
+    tag: 0.1.0
+    entrypoint:
+      script: "sleep 10"

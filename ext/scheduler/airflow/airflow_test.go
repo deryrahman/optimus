@@ -1,513 +1,374 @@
 package airflow_test
 
 import (
-	"bytes"
 	"context"
-	"fmt"
-	"io/ioutil"
-	"net/http"
-	"path/filepath"
+	"errors"
 	"testing"
-	"time"
 
-	"github.com/odpf/optimus/ext/scheduler/airflow2"
-
-	"github.com/google/uuid"
-
-	"github.com/odpf/optimus/ext/scheduler/airflow"
-	"gocloud.dev/blob"
-	"gocloud.dev/blob/memblob"
-
-	"github.com/odpf/optimus/job"
-
-	"github.com/stretchr/testify/mock"
-
-	"github.com/odpf/optimus/models"
+	"github.com/goto/salt/log"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
+	"gocloud.dev/blob"
+
+	"github.com/goto/optimus/core/scheduler"
+	"github.com/goto/optimus/core/tenant"
+	"github.com/goto/optimus/ext/scheduler/airflow"
 )
 
-type MockHttpClient struct {
-	DoFunc func(req *http.Request) (*http.Response, error)
-}
+func TestScheduler(t *testing.T) {
+	logger := log.NewNoop()
 
-func (m *MockHttpClient) Do(req *http.Request) (*http.Response, error) {
-	if m.DoFunc != nil {
-		return m.DoFunc(req)
-	}
-	// default if none provided
-	return &http.Response{}, nil
-}
-
-type MockedBucketFactory struct {
-	mock.Mock
-}
-
-func (m *MockedBucketFactory) New(ctx context.Context, proj models.ProjectSpec) (airflow2.Bucket, error) {
-	args := m.Called(ctx, proj)
-	return args.Get(0).(airflow2.Bucket), args.Error(1)
-}
-
-type MockedBucket struct {
-	mock.Mock
-	// inmemory
-	bucket *blob.Bucket
-}
-
-func (m *MockedBucket) WriteAll(ctx context.Context, key string, p []byte, opts *blob.WriterOptions) error {
-	_ = m.Called(ctx, key, p, opts)
-	return m.bucket.WriteAll(ctx, key, p, opts)
-}
-
-func (m *MockedBucket) ReadAll(ctx context.Context, key string) ([]byte, error) {
-	_ = m.Called(ctx, key)
-	return m.bucket.ReadAll(ctx, key)
-}
-
-func (m *MockedBucket) List(opts *blob.ListOptions) *blob.ListIterator {
-	_ = m.Called(opts)
-	return m.bucket.List(opts)
-}
-
-func (m *MockedBucket) Delete(ctx context.Context, key string) error {
-	_ = m.Called(ctx, key)
-	return m.bucket.Delete(ctx, key)
-}
-
-func (m *MockedBucket) Close() error {
-	return nil
-}
-
-type MockedCompiler struct {
-	mock.Mock
-}
-
-func (srv *MockedCompiler) Compile(template []byte, namespace models.NamespaceSpec, jobSpec models.JobSpec) (models.Job, error) {
-	args := srv.Called(template, namespace, jobSpec)
-	return args.Get(0).(models.Job), args.Error(1)
-}
-
-func TestAirflow(t *testing.T) {
-	ctx := context.Background()
-	proj := models.ProjectSpec{
-		Name: "proj-name",
-		Config: map[string]string{
-			models.ProjectStoragePathKey: "gs://mybucket/hello",
-		},
-		Secret: []models.ProjectSecretItem{
-			{
-				Name:  models.ProjectSecretStorageKey,
-				Value: "test-secret",
-			},
-		},
-	}
-	nsUUID := uuid.Must(uuid.NewRandom())
-	ns := models.NamespaceSpec{
-		ID:          nsUUID,
-		Name:        "local-namespace",
-		ProjectSpec: proj,
-	}
-	jobSpecs := []models.JobSpec{
-		{
-			Name: "job-1",
-		},
-	}
-	t.Run("Bootstrap", func(t *testing.T) {
-		t.Run("should successfully bootstrap for gcs buckets", func(t *testing.T) {
-			inmemBlob := memblob.OpenBucket(nil)
-			mbucket := &MockedBucket{
-				bucket: inmemBlob,
-			}
-			defer mbucket.AssertExpectations(t)
-
-			mbucketFac := new(MockedBucketFactory)
-			mbucketFac.On("New", ctx, proj).Return(mbucket, nil)
-			defer mbucketFac.AssertExpectations(t)
-
-			air := airflow.NewScheduler(mbucketFac, nil, nil)
-			mbucket.On("WriteAll", ctx, "dags/__lib.py", airflow.SharedLib, (*blob.WriterOptions)(nil)).Return(nil)
-			err := air.Bootstrap(ctx, proj)
-			assert.Nil(t, err)
-
-			storedBytes, err := inmemBlob.ReadAll(ctx, "dags/__lib.py")
-			assert.Nil(t, err)
-			assert.Equal(t, airflow.SharedLib, storedBytes)
-		})
-	})
 	t.Run("DeployJobs", func(t *testing.T) {
-		t.Run("should successfully deploy jobs to blob buckets", func(t *testing.T) {
-			inMemBlob := memblob.OpenBucket(nil)
-			mockBucket := &MockedBucket{
-				bucket: inMemBlob,
+		tnnt, _ := tenant.NewTenant("proj", "ns")
+		project, _ := tenant.NewProject("proj", map[string]string{
+			tenant.ProjectSchedulerHost:  "host",
+			tenant.ProjectStoragePathKey: "path",
+		}, map[string]string{})
+
+		t.Run("should return error if bucket creation fails", func(t *testing.T) {
+			jobs := []*scheduler.JobWithDetails{}
+
+			bucket := new(mockBucket)
+			bucketFactory := new(mockBucketFactory)
+			defer bucketFactory.AssertExpectations(t)
+
+			bucketFactory.On("New", mock.Anything, tnnt).Return(bucket, errors.New("bucket creation error")).Once()
+
+			sch := airflow.NewScheduler(logger, bucketFactory, nil, nil, nil, nil)
+			err := sch.DeployJobs(context.Background(), tnnt, jobs)
+			assert.Error(t, err)
+			assert.Contains(t, err.Error(), "error in creating storage client instance")
+		})
+
+		t.Run("should return error if __lib.py failed to be uploaded", func(t *testing.T) {
+			jobs := []*scheduler.JobWithDetails{}
+			bucketFactory := new(mockBucketFactory)
+			defer bucketFactory.AssertExpectations(t)
+			bucket := new(mockBucket)
+			defer bucket.AssertExpectations(t)
+
+			bucketFactory.On("New", mock.Anything, tnnt).Return(bucket, nil).Once()
+			bucket.On("WriteAll", mock.Anything, "dags/__lib.py", airflow.SharedLib, mock.Anything).Return(errors.New("upload error")).Once()
+			bucket.On("Close").Return(nil).Once()
+
+			sch := airflow.NewScheduler(logger, bucketFactory, nil, nil, nil, nil)
+			err := sch.DeployJobs(context.Background(), tnnt, jobs)
+			assert.Error(t, err)
+			assert.Contains(t, err.Error(), "error in writing __lib.py file")
+		})
+
+		t.Run("should return error if projectGetter fails", func(t *testing.T) {
+			jobs := []*scheduler.JobWithDetails{}
+
+			bucketFactory := new(mockBucketFactory)
+			defer bucketFactory.AssertExpectations(t)
+			bucket := new(mockBucket)
+			defer bucket.AssertExpectations(t)
+			projectGetter := new(mockProjectGetter)
+			defer projectGetter.AssertExpectations(t)
+
+			bucketFactory.On("New", mock.Anything, tnnt).Return(bucket, nil).Once()
+			bucket.On("WriteAll", mock.Anything, "dags/__lib.py", airflow.SharedLib, mock.Anything).Return(nil).Once()
+			bucket.On("Close").Return(nil).Once()
+			projectGetter.On("Get", mock.Anything, tnnt.ProjectName()).Return(nil, errors.New("project getter error")).Once()
+
+			sch := airflow.NewScheduler(logger, bucketFactory, nil, nil, projectGetter, nil)
+			err := sch.DeployJobs(context.Background(), tnnt, jobs)
+			assert.Error(t, err)
+			assert.Contains(t, err.Error(), "error in getting project details")
+		})
+
+		t.Run("should return error if compileAndUpload fails", func(t *testing.T) {
+			job := &scheduler.JobWithDetails{
+				Job: &scheduler.Job{
+					Name:   "job_name",
+					Tenant: tnnt,
+				},
 			}
-			defer mockBucket.AssertExpectations(t)
+			jobs := []*scheduler.JobWithDetails{job}
 
-			mockBucketFac := new(MockedBucketFactory)
-			mockBucketFac.On("New", ctx, proj).Return(mockBucket, nil)
-			defer mockBucketFac.AssertExpectations(t)
-
-			compiler := new(MockedCompiler)
-			air := airflow.NewScheduler(mockBucketFac, nil, compiler)
+			bucketFactory := new(mockBucketFactory)
+			defer bucketFactory.AssertExpectations(t)
+			bucket := new(mockBucket)
+			defer bucket.AssertExpectations(t)
+			projectGetter := new(mockProjectGetter)
+			defer projectGetter.AssertExpectations(t)
+			compiler := new(mockDagCompiler)
 			defer compiler.AssertExpectations(t)
 
-			compiler.On("Compile", air.GetTemplate(), ns, jobSpecs[0]).Return(models.Job{
-				Name:     jobSpecs[0].Name,
-				Contents: []byte("job-1-compiled"),
-			}, nil)
+			bucketFactory.On("New", mock.Anything, tnnt).Return(bucket, nil).Once()
+			bucket.On("WriteAll", mock.Anything, "dags/__lib.py", airflow.SharedLib, mock.Anything).Return(nil).Once()
+			bucket.On("Close").Return(nil).Once()
+			projectGetter.On("Get", mock.Anything, tnnt.ProjectName()).Return(project, nil).Once()
+			compiler.On("Compile", project, job).Return(nil, errors.New("compile error")).Once()
 
-			mockBucket.On("WriteAll", ctx, fmt.Sprintf("dags/%s/%s.py", nsUUID, jobSpecs[0].Name), []byte("job-1-compiled"), (*blob.WriterOptions)(nil)).Return(nil)
-			err := air.DeployJobs(ctx, ns, jobSpecs, nil)
-			assert.Nil(t, err)
+			sch := airflow.NewScheduler(logger, bucketFactory, nil, compiler, projectGetter, nil)
+			err := sch.DeployJobs(context.Background(), tnnt, jobs)
+			assert.Error(t, err)
+			assert.Contains(t, err.Error(), "compile error")
+		})
 
-			storedBytes, err := inMemBlob.ReadAll(ctx, fmt.Sprintf("dags/%s/%s.py", nsUUID, jobSpecs[0].Name))
-			assert.Nil(t, err)
-			assert.Equal(t, []byte("job-1-compiled"), storedBytes)
+		t.Run("should succeed if no errors encountered", func(t *testing.T) {
+			job := &scheduler.JobWithDetails{
+				Job: &scheduler.Job{
+					Name:   "job_name",
+					Tenant: tnnt,
+				},
+				Name: "job_name",
+			}
+			jobs := []*scheduler.JobWithDetails{job}
+
+			bucketFactory := new(mockBucketFactory)
+			defer bucketFactory.AssertExpectations(t)
+			bucket := new(mockBucket)
+			defer bucket.AssertExpectations(t)
+			projectGetter := new(mockProjectGetter)
+			defer projectGetter.AssertExpectations(t)
+			compiler := new(mockDagCompiler)
+			defer compiler.AssertExpectations(t)
+
+			compiledJob := []byte("compiled job")
+
+			bucketFactory.On("New", mock.Anything, tnnt).Return(bucket, nil).Once()
+			bucket.On("WriteAll", mock.Anything, "dags/__lib.py", airflow.SharedLib, mock.Anything).Return(nil).Once()
+			bucket.On("Close").Return(nil).Once()
+			projectGetter.On("Get", mock.Anything, tnnt.ProjectName()).Return(project, nil).Once()
+			compiler.On("Compile", project, job).Return(compiledJob, nil).Once()
+			bucket.On("WriteAll", mock.Anything, "dags/ns/job_name.py", compiledJob, mock.Anything).Return(nil).Once()
+
+			sch := airflow.NewScheduler(logger, bucketFactory, nil, compiler, projectGetter, nil)
+			err := sch.DeployJobs(context.Background(), tnnt, jobs)
+			assert.NoError(t, err)
+		})
+
+		t.Run("should only write library once, if 2 or more jobs are uploaded", func(t *testing.T) {
+			job1 := &scheduler.JobWithDetails{
+				Job: &scheduler.Job{
+					Name:   "job_name_1",
+					Tenant: tnnt,
+				},
+				Name: "job_name_1",
+			}
+			job2 := &scheduler.JobWithDetails{
+				Job: &scheduler.Job{
+					Name:   "job_name_2",
+					Tenant: tnnt,
+				},
+				Name: "job_name_2",
+			}
+			compiledJob1 := []byte("compiled job 1")
+			compiledJob2 := []byte("compiled job 2")
+
+			bucketFactory := new(mockBucketFactory)
+			defer bucketFactory.AssertExpectations(t)
+			bucket := new(mockBucket)
+			defer bucket.AssertExpectations(t)
+			projectGetter := new(mockProjectGetter)
+			defer projectGetter.AssertExpectations(t)
+			compiler := new(mockDagCompiler)
+			defer compiler.AssertExpectations(t)
+
+			bucketFactory.On("New", mock.Anything, tnnt).Return(bucket, nil).Twice()
+			bucket.On("Close").Return(nil).Twice()
+			projectGetter.On("Get", mock.Anything, tnnt.ProjectName()).Return(project, nil).Twice()
+			compiler.On("Compile", project, job1).Return(compiledJob1, nil).Once()
+			compiler.On("Compile", project, job2).Return(compiledJob2, nil).Once()
+
+			// should only write once
+			bucket.On("WriteAll", mock.Anything, "dags/__lib.py", airflow.SharedLib, mock.Anything).Return(nil).Once()
+			// while writing on 2 jobs
+			bucket.On("WriteAll", mock.Anything, "dags/ns/job_name_1.py", compiledJob1, mock.Anything).Return(nil).Once()
+			bucket.On("WriteAll", mock.Anything, "dags/ns/job_name_2.py", compiledJob2, mock.Anything).Return(nil).Once()
+
+			sch := airflow.NewScheduler(logger, bucketFactory, nil, compiler, projectGetter, nil)
+			err := sch.DeployJobs(context.Background(), tnnt, []*scheduler.JobWithDetails{job1})
+			assert.NoError(t, err)
+			err = sch.DeployJobs(context.Background(), tnnt, []*scheduler.JobWithDetails{job2})
+			assert.NoError(t, err)
 		})
 	})
-	t.Run("DeleteJobs", func(t *testing.T) {
-		t.Run("should successfully delete jobs from blob buckets", func(t *testing.T) {
-			jobKey := fmt.Sprintf("dags/%s/%s.py", nsUUID, jobSpecs[0].Name)
-
-			inMemBlob := memblob.OpenBucket(nil)
-			_ = inMemBlob.WriteAll(ctx, jobKey, []byte("hello"), nil)
-
-			mockBucket := &MockedBucket{
-				bucket: inMemBlob,
-			}
-			mockBucket.On("Delete", ctx, fmt.Sprintf("dags/%s/%s.py", nsUUID, jobSpecs[0].Name)).Return(nil)
-			defer mockBucket.AssertExpectations(t)
-
-			mockBucketFac := new(MockedBucketFactory)
-			mockBucketFac.On("New", ctx, proj).Return(mockBucket, nil)
-			defer mockBucketFac.AssertExpectations(t)
-
-			air := airflow.NewScheduler(mockBucketFac, nil, nil)
-			err := air.DeleteJobs(ctx, ns, []string{"job-1"}, nil)
-			assert.Nil(t, err)
-
-			jobStillExist, err := inMemBlob.Exists(ctx, jobKey)
-			assert.Nil(t, err)
-			assert.Equal(t, false, jobStillExist)
-		})
-		t.Run("should silently ignore delete operation on missing job from blob buckets", func(t *testing.T) {
-			inMemBlob := memblob.OpenBucket(nil)
-			mockBucket := &MockedBucket{
-				bucket: inMemBlob,
-			}
-			mockBucket.On("Delete", ctx, fmt.Sprintf("dags/%s/%s.py", nsUUID, jobSpecs[0].Name)).Return(nil)
-			defer mockBucket.AssertExpectations(t)
-
-			mockBucketFac := new(MockedBucketFactory)
-			mockBucketFac.On("New", ctx, proj).Return(mockBucket, nil)
-			defer mockBucketFac.AssertExpectations(t)
-
-			air := airflow.NewScheduler(mockBucketFac, nil, nil)
-			err := air.DeleteJobs(ctx, ns, []string{"job-1"}, nil)
-			assert.Nil(t, err)
-		})
-	})
-	t.Run("ListJobs", func(t *testing.T) {
-		t.Run("should only list item names if asked to skip content", func(t *testing.T) {
-			inMemBlob := memblob.OpenBucket(nil)
-			mockBucket := &MockedBucket{
-				bucket: inMemBlob,
-			}
-			_ = inMemBlob.WriteAll(ctx, filepath.Join(airflow2.PathForJobDirectory(airflow2.JobsDir, ns.ID.String()), "file1.py"), []byte("test1"), nil)
-			_ = inMemBlob.WriteAll(ctx, filepath.Join(airflow2.PathForJobDirectory(airflow2.JobsDir, ns.ID.String()), "file2.py"), []byte("test2"), nil)
-			_ = inMemBlob.WriteAll(ctx, "bar.py", []byte("test3"), nil)
-			mockBucket.On("List", &blob.ListOptions{
-				Prefix: airflow2.PathForJobDirectory(airflow2.JobsDir, ns.ID.String()),
-			})
-			defer mockBucket.AssertExpectations(t)
-
-			mockBucketFac := new(MockedBucketFactory)
-			mockBucketFac.On("New", ctx, proj).Return(mockBucket, nil)
-			defer mockBucketFac.AssertExpectations(t)
-
-			air := airflow.NewScheduler(mockBucketFac, nil, nil)
-			respJobs, err := air.ListJobs(ctx, ns, models.SchedulerListOptions{OnlyName: true})
-			assert.Nil(t, err)
-			assert.Equal(t, 2, len(respJobs))
-		})
-		t.Run("should only list item names if extension matches requested job", func(t *testing.T) {
-			inMemBlob := memblob.OpenBucket(nil)
-			mockBucket := &MockedBucket{
-				bucket: inMemBlob,
-			}
-			_ = inMemBlob.WriteAll(ctx, filepath.Join(airflow2.PathForJobDirectory(airflow2.JobsDir, ns.ID.String()), "file1.py"), []byte("test1"), nil)
-			_ = inMemBlob.WriteAll(ctx, filepath.Join(airflow2.PathForJobDirectory(airflow2.JobsDir, ns.ID.String()), "file2.json"), []byte("test2"), nil)
-			_ = inMemBlob.WriteAll(ctx, "bar.py", []byte("test3"), nil)
-			mockBucket.On("List", &blob.ListOptions{
-				Prefix: airflow2.PathForJobDirectory(airflow2.JobsDir, ns.ID.String()),
-			})
-			defer mockBucket.AssertExpectations(t)
-
-			mockBucketFac := new(MockedBucketFactory)
-			mockBucketFac.On("New", ctx, proj).Return(mockBucket, nil)
-			defer mockBucketFac.AssertExpectations(t)
-
-			air := airflow.NewScheduler(mockBucketFac, nil, nil)
-			respJobs, err := air.ListJobs(ctx, ns, models.SchedulerListOptions{OnlyName: true})
-			assert.Nil(t, err)
-			assert.Equal(t, 1, len(respJobs))
-		})
-		t.Run("should list item with name and content correctly", func(t *testing.T) {
-			inMemBlob := memblob.OpenBucket(nil)
-			mockBucket := &MockedBucket{
-				bucket: inMemBlob,
-			}
-			_ = inMemBlob.WriteAll(ctx, airflow2.PathFromJobName(airflow.JobsDir, ns.ID.String(), "file1", airflow.JobsExtension), []byte("test1"), nil)
-			_ = inMemBlob.WriteAll(ctx, airflow2.PathFromJobName(airflow.JobsDir, ns.ID.String(), "file2", airflow.JobsExtension), []byte("test2"), nil)
-			mockBucket.On("List", &blob.ListOptions{
-				Prefix: airflow2.PathForJobDirectory(airflow2.JobsDir, ns.ID.String()),
-			})
-			mockBucket.On("ReadAll", ctx, airflow2.PathFromJobName(airflow.JobsDir, ns.ID.String(), "file1", airflow.JobsExtension))
-			mockBucket.On("ReadAll", ctx, airflow2.PathFromJobName(airflow.JobsDir, ns.ID.String(), "file2", airflow.JobsExtension))
-			defer mockBucket.AssertExpectations(t)
-
-			mockBucketFac := new(MockedBucketFactory)
-			mockBucketFac.On("New", ctx, proj).Return(mockBucket, nil)
-			defer mockBucketFac.AssertExpectations(t)
-
-			air := airflow.NewScheduler(mockBucketFac, nil, nil)
-			respJobs, err := air.ListJobs(ctx, ns, models.SchedulerListOptions{})
-			assert.Nil(t, err)
-			assert.Equal(t, 2, len(respJobs))
-		})
-	})
-	t.Run("GetJobStatus", func(t *testing.T) {
-		host := "http://airflow.example.io"
-
-		t.Run("should return job status with valid args", func(t *testing.T) {
-			respString := `
-[
-{
-	"dag_id": "sample_select",
-	"dag_run_url": "/graph?dag_id=sample_select&execution_date=2020-03-25+02%3A00%3A00%2B00%3A00",
-	"execution_date": "2020-03-25T02:00:00+00:00",
-	"id": 1997,
-	"run_id": "scheduled__2020-03-25T02:00:00+00:00",
-	"start_date": "2020-06-01T16:32:58.489042+00:00",
-	"state": "success"
-},
-{
-	"dag_id": "sample_select",
-	"dag_run_url": "/graph?dag_id=sample_select&execution_date=2020-03-26+02%3A00%3A00%2B00%3A00",
-	"execution_date": "2020-03-26T02:00:00+00:00",
-	"id": 1998,
-	"run_id": "scheduled__2020-03-26T02:00:00+00:00",
-	"start_date": "2020-06-01T16:33:01.020645+00:00",
-	"state": "success"
 }
-]`
-			// create a new reader with JSON
-			r := ioutil.NopCloser(bytes.NewReader([]byte(respString)))
-			client := &MockHttpClient{
-				DoFunc: func(req *http.Request) (*http.Response, error) {
-					return &http.Response{
-						StatusCode: http.StatusOK,
-						Body:       r,
-					}, nil
-				},
-			}
 
-			air := airflow.NewScheduler(nil, client, nil)
-			status, err := air.GetJobStatus(ctx, models.ProjectSpec{
-				Name: "test-proj",
-				Config: map[string]string{
-					models.ProjectSchedulerHost: host,
-				},
-			}, "sample_select")
-
-			assert.Nil(t, err)
-			assert.Len(t, status, 2)
-		})
-		t.Run("should fail if host fails to return OK", func(t *testing.T) {
-			respString := `INTERNAL ERROR`
-			r := ioutil.NopCloser(bytes.NewReader([]byte(respString)))
-			client := &MockHttpClient{
-				DoFunc: func(req *http.Request) (*http.Response, error) {
-					return &http.Response{
-						StatusCode: http.StatusInternalServerError,
-						Body:       r,
-					}, nil
-				},
-			}
-
-			air := airflow.NewScheduler(nil, client, nil)
-			status, err := air.GetJobStatus(ctx, models.ProjectSpec{
-				Name: "test-proj",
-				Config: map[string]string{
-					models.ProjectSchedulerHost: host,
-				},
-			}, "sample_select")
-
-			assert.NotNil(t, err)
-			assert.Len(t, status, 0)
-		})
-	})
-	t.Run("Clear", func(t *testing.T) {
-		host := "http://airflow.example.io"
-		startDate := "2021-05-20"
-		startDateTime, _ := time.Parse(job.ReplayDateFormat, startDate)
-		endDate := "2021-05-25"
-		endDateTime, _ := time.Parse(job.ReplayDateFormat, endDate)
-
-		t.Run("should return job status with valid args", func(t *testing.T) {
-			respString := `
-{
-	"http_response_code": 200,
-	"status": "success"
-}`
-			// create a new reader with JSON
-			r := ioutil.NopCloser(bytes.NewReader([]byte(respString)))
-			client := &MockHttpClient{
-				DoFunc: func(req *http.Request) (*http.Response, error) {
-					return &http.Response{
-						StatusCode: http.StatusOK,
-						Body:       r,
-					}, nil
-				},
-			}
-
-			air := airflow.NewScheduler(nil, client, nil)
-			err := air.Clear(ctx, models.ProjectSpec{
-				Name: "test-proj",
-				Config: map[string]string{
-					models.ProjectSchedulerHost: host,
-				},
-			}, "sample_select", startDateTime, endDateTime)
-
-			assert.Nil(t, err)
-		})
-		t.Run("should fail if host fails to return OK", func(t *testing.T) {
-			respString := `INTERNAL ERROR`
-			r := ioutil.NopCloser(bytes.NewReader([]byte(respString)))
-			client := &MockHttpClient{
-				DoFunc: func(req *http.Request) (*http.Response, error) {
-					return &http.Response{
-						StatusCode: http.StatusInternalServerError,
-						Body:       r,
-					}, nil
-				},
-			}
-
-			air := airflow.NewScheduler(nil, client, nil)
-			err := air.Clear(ctx, models.ProjectSpec{
-				Name: "test-proj",
-				Config: map[string]string{
-					models.ProjectSchedulerHost: host,
-				},
-			}, "sample_select", startDateTime, endDateTime)
-
-			assert.NotNil(t, err)
-		})
-	})
-	t.Run("GetJobRunStatus", func(t *testing.T) {
-		host := "http://airflow.example.io"
-		startDate := "2020-03-25"
-		startDateTime, _ := time.Parse(job.ReplayDateFormat, startDate)
-		endDate := "2020-03-27"
-		endDateTime, _ := time.Parse(job.ReplayDateFormat, endDate)
-		t.Run("should return dag run status list with valid args", func(t *testing.T) {
-			respString := `
-[
-{
-	"dag_id": "sample_select",
-	"dag_run_url": "/graph?dag_id=sample_select&execution_date=2020-03-25+02%3A00%3A00%2B00%3A00",
-	"execution_date": "2020-03-25T02:00:00+00:00",
-	"id": 1997,
-	"run_id": "scheduled__2020-03-25T02:00:00+00:00",
-	"start_date": "2020-06-01T16:32:58.489042+00:00",
-	"state": "success"
-},
-{
-	"dag_id": "sample_select",
-	"dag_run_url": "/graph?dag_id=sample_select&execution_date=2020-03-26+02%3A00%3A00%2B00%3A00",
-	"execution_date": "2020-03-26T02:00:00+00:00",
-	"id": 1998,
-	"run_id": "scheduled__2020-03-26T02:00:00+00:00",
-	"start_date": "2020-06-01T16:33:01.020645+00:00",
-	"state": "running"
+// mockBucket is an autogenerated mock type for the Bucket type
+type mockBucket struct {
+	mock.Mock
 }
-]`
-			expectedExecutionTime0, _ := time.Parse(models.InstanceScheduledAtTimeLayout, "2020-03-25T02:00:00+00:00")
-			expectedExecutionTime1, _ := time.Parse(models.InstanceScheduledAtTimeLayout, "2020-03-26T02:00:00+00:00")
-			expectedStatus := []models.JobStatus{
-				{
-					ScheduledAt: expectedExecutionTime0,
-					State:       models.RunStateSuccess,
-				},
-				{
-					ScheduledAt: expectedExecutionTime1,
-					State:       models.RunStateRunning,
-				},
-			}
 
-			// create a new reader with JSON
-			r := ioutil.NopCloser(bytes.NewReader([]byte(respString)))
-			client := &MockHttpClient{
-				DoFunc: func(req *http.Request) (*http.Response, error) {
-					return &http.Response{
-						StatusCode: http.StatusOK,
-						Body:       r,
-					}, nil
-				},
-			}
+// Close provides a mock function with given fields:
+func (_m *mockBucket) Close() error {
+	ret := _m.Called()
 
-			air := airflow.NewScheduler(nil, client, nil)
-			status, err := air.GetJobRunStatus(ctx, models.ProjectSpec{
-				Name: "test-proj",
-				Config: map[string]string{
-					models.ProjectSchedulerHost: host,
-				},
-			}, "sample_select", startDateTime, endDateTime, 0)
+	if len(ret) == 0 {
+		panic("no return value specified for Close")
+	}
 
-			assert.Nil(t, err)
-			assert.Equal(t, expectedStatus, status)
-		})
-		t.Run("should not return any status if no dag run found for the requested window", func(t *testing.T) {
-			respString := `
-[
-{
-	"dag_id": "sample_select",
-	"dag_run_url": "/graph?dag_id=sample_select&execution_date=2020-03-25+02%3A00%3A00%2B00%3A00",
-	"execution_date": "2020-03-01T02:00:00+00:00",
-	"id": 1997,
-	"run_id": "scheduled__2020-03-25T02:00:00+00:00",
-	"start_date": "2020-06-01T16:32:58.489042+00:00",
-	"state": "success"
-},
-{
-	"dag_id": "sample_select",
-	"dag_run_url": "/graph?dag_id=sample_select&execution_date=2020-03-26+02%3A00%3A00%2B00%3A00",
-	"execution_date": "2020-03-02T02:00:00+00:00",
-	"id": 1998,
-	"run_id": "scheduled__2020-03-26T02:00:00+00:00",
-	"start_date": "2020-06-01T16:33:01.020645+00:00",
-	"state": "running"
+	var r0 error
+	if rf, ok := ret.Get(0).(func() error); ok {
+		r0 = rf()
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
 }
-]`
-			// create a new reader with JSON
-			r := ioutil.NopCloser(bytes.NewReader([]byte(respString)))
-			client := &MockHttpClient{
-				DoFunc: func(req *http.Request) (*http.Response, error) {
-					return &http.Response{
-						StatusCode: http.StatusOK,
-						Body:       r,
-					}, nil
-				},
-			}
 
-			air := airflow.NewScheduler(nil, client, nil)
-			status, err := air.GetJobRunStatus(ctx, models.ProjectSpec{
-				Name: "test-proj",
-				Config: map[string]string{
-					models.ProjectSchedulerHost: host,
-				},
-			}, "sample_select", startDateTime, endDateTime, 0)
+// Delete provides a mock function with given fields: ctx, key
+func (_m *mockBucket) Delete(ctx context.Context, key string) error {
+	ret := _m.Called(ctx, key)
 
-			assert.Nil(t, err)
-			assert.Len(t, status, 0)
-		})
-	})
+	if len(ret) == 0 {
+		panic("no return value specified for Delete")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func(context.Context, string) error); ok {
+		r0 = rf(ctx, key)
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
+// List provides a mock function with given fields: opts
+func (_m *mockBucket) List(opts *blob.ListOptions) *blob.ListIterator {
+	ret := _m.Called(opts)
+
+	if len(ret) == 0 {
+		panic("no return value specified for List")
+	}
+
+	var r0 *blob.ListIterator
+	if rf, ok := ret.Get(0).(func(*blob.ListOptions) *blob.ListIterator); ok {
+		r0 = rf(opts)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*blob.ListIterator)
+		}
+	}
+
+	return r0
+}
+
+// WriteAll provides a mock function with given fields: ctx, key, p, opts
+func (_m *mockBucket) WriteAll(ctx context.Context, key string, p []byte, opts *blob.WriterOptions) error {
+	ret := _m.Called(ctx, key, p, opts)
+
+	if len(ret) == 0 {
+		panic("no return value specified for WriteAll")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func(context.Context, string, []byte, *blob.WriterOptions) error); ok {
+		r0 = rf(ctx, key, p, opts)
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
+// mockBucketFactory is an autogenerated mock type for the BucketFactory type
+type mockBucketFactory struct {
+	mock.Mock
+}
+
+// New provides a mock function with given fields: ctx, _a1
+func (_m *mockBucketFactory) New(ctx context.Context, _a1 tenant.Tenant) (airflow.Bucket, error) {
+	ret := _m.Called(ctx, _a1)
+
+	if len(ret) == 0 {
+		panic("no return value specified for New")
+	}
+
+	var r0 airflow.Bucket
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, tenant.Tenant) (airflow.Bucket, error)); ok {
+		return rf(ctx, _a1)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, tenant.Tenant) airflow.Bucket); ok {
+		r0 = rf(ctx, _a1)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(airflow.Bucket)
+		}
+	}
+
+	if rf, ok := ret.Get(1).(func(context.Context, tenant.Tenant) error); ok {
+		r1 = rf(ctx, _a1)
+	} else {
+		r1 = ret.Error(1)
+	}
+
+	return r0, r1
+}
+
+// mockDagCompiler is an autogenerated mock type for the DagCompiler type
+type mockDagCompiler struct {
+	mock.Mock
+}
+
+// Compile provides a mock function with given fields: project, job
+func (_m *mockDagCompiler) Compile(project *tenant.Project, job *scheduler.JobWithDetails) ([]byte, error) {
+	ret := _m.Called(project, job)
+
+	if len(ret) == 0 {
+		panic("no return value specified for Compile")
+	}
+
+	var r0 []byte
+	var r1 error
+	if rf, ok := ret.Get(0).(func(*tenant.Project, *scheduler.JobWithDetails) ([]byte, error)); ok {
+		return rf(project, job)
+	}
+	if rf, ok := ret.Get(0).(func(*tenant.Project, *scheduler.JobWithDetails) []byte); ok {
+		r0 = rf(project, job)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]byte)
+		}
+	}
+
+	if rf, ok := ret.Get(1).(func(*tenant.Project, *scheduler.JobWithDetails) error); ok {
+		r1 = rf(project, job)
+	} else {
+		r1 = ret.Error(1)
+	}
+
+	return r0, r1
+}
+
+// mockProjectGetter is an autogenerated mock type for the ProjectGetter type
+type mockProjectGetter struct {
+	mock.Mock
+}
+
+// Get provides a mock function with given fields: _a0, _a1
+func (_m *mockProjectGetter) Get(_a0 context.Context, _a1 tenant.ProjectName) (*tenant.Project, error) {
+	ret := _m.Called(_a0, _a1)
+
+	if len(ret) == 0 {
+		panic("no return value specified for Get")
+	}
+
+	var r0 *tenant.Project
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, tenant.ProjectName) (*tenant.Project, error)); ok {
+		return rf(_a0, _a1)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, tenant.ProjectName) *tenant.Project); ok {
+		r0 = rf(_a0, _a1)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*tenant.Project)
+		}
+	}
+
+	if rf, ok := ret.Get(1).(func(context.Context, tenant.ProjectName) error); ok {
+		r1 = rf(_a0, _a1)
+	} else {
+		r1 = ret.Error(1)
+	}
+
+	return r0, r1
 }
